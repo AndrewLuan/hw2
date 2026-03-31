@@ -3,10 +3,6 @@ set -euo pipefail
 
 
 
-# 你需要在运行前确保当前工作目录是 hw2 根目录
-ROOT_DIR=$(cd "$(dirname "$0"); pwd)
-cd "$ROOT_DIR"
-
 # 配置项：请按需修改
 # 1) 超参数网格（示例）
 EMBEDDING_DIMS=(64 128)
@@ -34,7 +30,7 @@ DEVICE="cuda"  # 如需改为 cpu，可改为 cpu
 PYTHON_CMD="python3"
 
 # 6) 运行网格搜索
-python3 -m hw2.hyperparam_search \
+python3 -m hyperparam_search \
   --prep_module ${PREP_MODULE} \
   --best_model_path ${BEST_MODEL_PATH} \
   --model_class ${MODEL_CLASS} \

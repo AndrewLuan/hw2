@@ -1,38 +1,42 @@
-
-from tensorboardX import SummaryWriter
-from ast import Tuple
+import os
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 import torch.optim as optim
-from tqdm import tqdm
-from utils import preprocessing
-from torch.utils.data import DataLoader, Dataset
+import torch.distributed as dist
+import torch.multiprocessing as mp
+from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.utils.data import DataLoader, Dataset, DistributedSampler, Subset
 from torch.nn.utils.rnn import pad_sequence
+from torch.utils.tensorboard import SummaryWriter
+from tqdm import tqdm
+import itertools
 
 
-log_dir = "runs/BILSTM_experiment"
-writer = SummaryWriter(log_dir)
+from utils import preprocessing 
 
-device = torch.device(
-    "mps" if torch.backends.mps.is_available()
-    else "cuda" if torch.cuda.is_available()
-    else
-    "cpu")
-print(device)
+# ==============================
+# Search Completed!
+# Best Global Val Loss: 0.1616
+# Best Config: {'lr': 0.001, 'emb_dim': 128, 'hidden_dim': 128, 'dropout': 0.5}
+# ==============================
 
-prep = preprocessing()
 
-all_sentences = []
-for fpath in prep.TRAIN_FILES:
-    all_sentences.extend(prep.load_file(fpath))
-
-training_data = [(item["tokens"], item["tags"])
-                 # List[Tuple[list[str], List[str]]]
-                 for item in all_sentences]
-if training_data:
-    print(f"Loaded {len(training_data)} sentences.")
-    print(f"Sample: {training_data[0]}")
+def prepare_data(prep):
+    all_sentences = []
+    for fpath in prep.TRAIN_FILES:
+        all_sentences.extend(prep.load_file(fpath))
+    
+    train_data = [(item["tokens"], item["tags"]) for item in all_sentences]
+    
+    val_sentences = prep.load_file(prep.DEV_FILE)
+    val_data = [(item["tokens"], item["tags"]) for item in val_sentences]
+    
+    word_to_ix = {"<PAD>": 0, "<UNK>": 1}
+    for sent, _ in train_data:
+        for word in sent:
+            if word not in word_to_ix:
+                word_to_ix[word] = len(word_to_ix)
+    return train_data, val_data, word_to_ix
 
 
 class NERDataset(Dataset):
@@ -45,110 +49,169 @@ class NERDataset(Dataset):
 
     def __getitem__(self, idx):
         sent, tags = self.data[idx]
-        x = torch.tensor([self.word_to_ix[w] for w in sent], dtype=torch.long)
+        
+        x = torch.tensor([self.word_to_ix.get(w, 1) for w in sent], dtype=torch.long)
         y = torch.tensor(tags, dtype=torch.long)
         return x, y
 
-
 def collate_fn(batch):
     sentences, tags = zip(*batch)
-    sentences_padded = pad_sequence(
-        sentences, batch_first=True, padding_value=0)
-    tags_padded = pad_sequence(
-        tags, batch_first=True, padding_value=-1)  # -1 表示忽略计算
+    sentences_padded = pad_sequence(sentences, batch_first=True, padding_value=0)
+    tags_padded = pad_sequence(tags, batch_first=True, padding_value=-1)
     return sentences_padded, tags_padded
 
-
-word_to_ix = {}
-# For each words-list (sentence) and tags-list in each tuple of training_data
-for sent, tags in training_data:
-    for word in sent:
-        if word not in word_to_ix:  # word has not been assigned an index yet
-            # Assign each word with a unique index
-            word_to_ix[word] = len(word_to_ix)
-
-
-tag_to_ix = {"O": 0, "B-CARDINAL": 1, "B-DATE": 2, "I-DATE": 3, "B-PERSON": 4, "I-PERSON": 5, "B-NORP": 6, "B-GPE": 7, "I-GPE": 8, "B-LAW": 9, "I-LAW": 10, "B-ORG": 11, "I-ORG": 12, "B-PERCENT": 13, "I-PERCENT": 14, "B-ORDINAL": 15, "B-MONEY": 16, "I-MONEY": 17, "B-WORK_OF_ART": 18, "I-WORK_OF_ART": 19,
-             "B-FAC": 20, "B-TIME": 21, "I-CARDINAL": 22, "B-LOC": 23, "B-QUANTITY": 24, "I-QUANTITY": 25, "I-NORP": 26, "I-LOC": 27, "B-PRODUCT": 28, "I-TIME": 29, "B-EVENT": 30, "I-EVENT": 31, "I-FAC": 32, "B-LANGUAGE": 33, "I-PRODUCT": 34, "I-ORDINAL": 35, "I-LANGUAGE": 36}  # Assign each tag with a unique index
-TAGSET_SIZE = len(tag_to_ix)
-VOCAB_SIZE = len(word_to_ix) + 1
-# These will usually be more like 32 or 64 dimensional.
-# We will keep them small, so we can see how the weights change as we train.
-EMBEDDING_DIM = 128
-HIDDEN_DIM = 128
-
-
-train_dataset = NERDataset(training_data, word_to_ix)
-train_loader = DataLoader(train_dataset, batch_size=32,
-                          shuffle=True, collate_fn=collate_fn)
-
-
 class LSTMTagger(nn.Module):
-
-    def __init__(self, embedding_dim, hidden_dim, vocab_size, tagset_size, dropout=0.5):
+    def __init__(self, embedding_dim, hidden_dim, vocab_size, tagset_size, dropout):
         super(LSTMTagger, self).__init__()
-        self.hidden_dim = hidden_dim
-
         self.word_embeddings = nn.Embedding(vocab_size, embedding_dim)
-
-        # The LSTM takes word embeddings as inputs, and outputs hidden states
-        # with dimensionality hidden_dim.
-        self.lstm = nn.LSTM(embedding_dim, hidden_dim,
-                            bidirectional=True, batch_first=True)
-
-        # to prevent overfitting
+        self.lstm = nn.LSTM(embedding_dim, hidden_dim, bidirectional=True, batch_first=True)
         self.dropout = nn.Dropout(dropout)
-
-        # Hidden layer maps from 2*hidden_dim (due to bidirection) to tag space
         self.hidden2tag = nn.Linear(hidden_dim * 2, tagset_size)
 
     def forward(self, sentence):
-        # sentence shape: [batch, seq_len]
-
         embeds = self.word_embeddings(sentence)
-        # embeds: [batch, seq_len, embedding_dim]
         lstm_out, _ = self.lstm(embeds)
-        # lstm_out: [batch, seq_len, 2*hidden]
         lstm_out = self.dropout(lstm_out)
-        tag_space = self.hidden2tag(lstm_out)
-        # [batch, seq_len, tagset]
-        return tag_space  # later use CELoss
+        return self.hidden2tag(lstm_out)
 
+# --- 3. DDP 设置 ---
+def setup(rank, world_size):
+    os.environ['MASTER_ADDR'] = 'localhost'
+    os.environ['MASTER_PORT'] = '12355'
+    dist.init_process_group("nccl" if torch.cuda.is_available() else "gloo", rank=rank, world_size=world_size)
+    if torch.cuda.is_available():
+        torch.cuda.set_device(rank)
 
-model = LSTMTagger(EMBEDDING_DIM, HIDDEN_DIM,
-                   VOCAB_SIZE, TAGSET_SIZE).to(device)
-# ignore_index=-1 (tags)
-loss_function = nn.CrossEntropyLoss(ignore_index=-1)
-optimizer = optim.Adam(model.parameters(), lr=0.001)  # Adam faster than SGD
-writer = SummaryWriter('runs/BiLSTM_experiment')
-(example, _) = next(iter(train_loader))
-writer.add_graph(model, input_to_model=example.to(device))
+def cleanup():
+    dist.destroy_process_group()
 
-for epoch in tqdm(range(10)):
-    model.train()
-    total_loss = 0.0
-    for batch_idx, (sentences, targets) in enumerate(train_loader):
+# --- 4. 核心训练与验证函数 ---
+def train_worker(rank, world_size, train_data, val_data, word_to_ix, tagset_size, config, shared_state):
+    setup(rank, world_size)
+    
+    # 1. 准备超参和日志
+    emb_dim = config['emb_dim']
+    hidden_dim = config['hidden_dim']
+    lr = config['lr']
+    dropout = config['dropout']
+    epochs = 10 
+    
+    # 日志文件夹包含超参信息，方便在 Tensorboard 中检索和对比
+    exp_name = f"LR_{lr}_EMB_{emb_dim}_HID_{hidden_dim}_DO_{dropout}"
+    log_dir = os.path.join("runs/hparam_search", exp_name)
+    
+    writer = None
+    if rank == 0:
+        writer = SummaryWriter(log_dir)
 
-        sent_2device, targets = sentences.to(
-            device), targets.to(device)
+    # 2. 初始化模型
+    device = torch.device(f"cuda:{rank}" if torch.cuda.is_available() else "cpu")
+    model = LSTMTagger(emb_dim, hidden_dim, len(word_to_ix), tagset_size, dropout).to(device)
+    model = DDP(model, device_ids=[rank] if torch.cuda.is_available() else None)
+    
+    loss_function = nn.CrossEntropyLoss(ignore_index=-1)
+    optimizer = optim.Adam(model.parameters(), lr=lr)
 
-        model.zero_grad()
+    # 3. 数据加载
+    train_set = NERDataset(train_data, word_to_ix)
+    val_set = NERDataset(val_data, word_to_ix)
+    train_sampler = DistributedSampler(train_set, num_replicas=world_size, rank=rank)
+    train_loader = DataLoader(train_set, batch_size=32, sampler=train_sampler, collate_fn=collate_fn)
+    val_loader = DataLoader(val_set, batch_size=32, collate_fn=collate_fn)
 
-        tag_scores = model(sent_2device)
-        logits = tag_scores.view(-1, TAGSET_SIZE)
-        target_flat = targets.view(-1)
+    for epoch in range(epochs):
+        train_sampler.set_epoch(epoch)
+        model.train()
+        total_train_loss = 0
+        for sentences, targets in train_loader:
+            sentences, targets = sentences.to(device), targets.to(device)
+            optimizer.zero_grad()
+            outputs = model(sentences)
+            loss = loss_function(outputs.view(-1, tagset_size), targets.view(-1))
+            loss.backward()
+            optimizer.step()
+            total_train_loss += loss.item()
 
-        loss = loss_function(logits, target_flat)
+        # 4. 验证与全局最优模型保存
+        if rank == 0:
+            model.eval()
+            total_val_loss = 0
+            with torch.no_grad():
+                for v_sentences, v_targets in val_loader:
+                    v_sentences, v_targets = v_sentences.to(device), v_targets.to(device)
+                    v_outputs = model(v_sentences)
+                    v_loss = loss_function(v_outputs.view(-1, tagset_size), v_targets.view(-1))
+                    total_val_loss += v_loss.item()
+            
+            avg_train_loss = total_train_loss / len(train_loader)
+            avg_val_loss = total_val_loss / len(val_loader)
+            
+            # 写入 TensorBoard
+            writer.add_scalar('Loss/Train', avg_train_loss, epoch)
+            writer.add_scalar('Loss/Valid', avg_val_loss, epoch)
+            
+            print(f"[{exp_name}] Epoch {epoch}: Val Loss = {avg_val_loss:.4f}")
 
-        loss.backward()
-        optimizer.step()
+            # --- 关键逻辑：跨超参组合对比 ---
+            # 如果当前验证集 Loss 低于所有实验中见过的最低 Loss
+            if avg_val_loss < shared_state['global_best_loss']:
+                shared_state['global_best_loss'] = avg_val_loss
+                shared_state['best_config'] = config
+                
+                # 保存全局最好的模型
+                save_path = "models/best_model_BiLSTM.pth"
+                os.makedirs("models", exist_ok=True)
+                torch.save({
+                    'epoch': epoch,
+                    'model_state_dict': model.module.state_dict(),
+                    'optimizer_state_dict': optimizer.state_dict(),
+                    'loss': avg_val_loss,
+                    'config': config
+                }, save_path)
+                print(f"!!! New Global Best found: {avg_val_loss:.4f} (Config: {exp_name})")
 
-        total_loss += loss.item()
-        if batch_idx % 100 == 0:
-            print(f"Epoch {epoch}, Batch {batch_idx}, Loss: {loss.item():.4f}")
+    if rank == 0: writer.close()
+    cleanup()
 
-    avg_loss = total_loss / len(train_loader)
-    writer.add_scalar('Loss/Train', avg_loss, epoch)
+# --- 5. 主程序与超参循环 ---
+if __name__ == "__main__":
+    # 初始化数据
+    prep = preprocessing() # 你的预处理类
+    train_data, val_data, word_to_ix = prepare_data(prep)
+    tagset_size = 37 # 根据你的 tag_to_ix 长度
 
-writer.close()
-print(f"训练完成，日志已保存至 {log_dir}")
+    # 定义超参搜索空间
+    search_space = {
+        'lr': [1e-3, 5e-4],
+        'emb_dim': [64, 128],
+        'hidden_dim': [128],
+        'dropout': [0.3, 0.5]
+    }
+
+    # 生成所有组合
+    keys, values = zip(*search_space.items())
+    combinations = [dict(zip(keys, v)) for v in itertools.product(*values)]
+    
+    #跨进程共享
+    manager = mp.Manager()
+    shared_state = manager.dict()
+    shared_state['global_best_loss'] = float('inf')
+    shared_state['best_config'] = None
+    
+    world_size = torch.cuda.device_count() if torch.cuda.is_available() else 1
+    print(f"Starting Grid Search. Total combinations: {len(combinations)}")
+    print(f"Total experiments to run: {len(combinations)}")
+
+    for config in combinations:
+        mp.spawn(
+            train_worker,
+            args=(world_size, train_data, val_data, word_to_ix, tagset_size, config, shared_state),
+            nprocs=world_size,
+            join=True
+        )
+
+    print("\n" + "="*30)
+    print("Search Completed!")
+    print(f"Best Global Val Loss: {shared_state['global_best_loss']:.4f}")
+    print(f"Best Config: {shared_state['best_config']}")
+    print("="*30)
